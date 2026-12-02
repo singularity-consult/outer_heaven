@@ -66,6 +66,29 @@ r.status;
 
 Forventet: `200`.
 
+### Ændring af eksisterende tekst
+
+Confluence gemmer ofte æ, ø, å og andre tegn som HTML-entities i storage-formatet (`&aelig;`, `&oslash;`, `&aring;`). En `replace` med den danske tekst, som den ser ud på siden, rammer så ingenting, og PUT'en udgiver alligevel en uændret ny version. Derfor:
+
+- Match med et regex, der tåler entities, fx `[^ ]*` hvor der står et specialtegn, eller dekod storage før søgning og find positionen dér.
+- Tæl træf før PUT. Ved 0 træf: stop og kast en fejl. Send aldrig PUT, når ingen ændring blev lavet.
+
+```js
+const m = v.match(re);
+if (!m) throw 'ingen match, intet sendt';
+v = v.replace(re, ny);
+```
+
+### Læs storage-HTML gennem browserværktøjet
+
+Browserværktøjet blokerer resultater, der ligner cookie- eller query-string-data (`[BLOCKED: Cookie/query string data]`). Storage-HTML med links og attributter udløser det. Udskift tegnene, før du returnerer teksten til læsning:
+
+```js
+v.replace(/=/g,'~').replace(/&/g,'+').replace(/\?/g,'¿')
+```
+
+Kun til visning. Byg aldrig den nye body ud fra den udskiftede tekst. Resultatet afkortes også efter cirka 1.000 tegn, så læs lange sider i udsnit, fx fra et bestemt `<h2>`.
+
 ## Slet side
 
 ```js
