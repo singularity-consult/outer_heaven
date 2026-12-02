@@ -50,6 +50,7 @@ Hver side slutter med en ændringslog (`templates/changelog.md`). Confluence har
 - **Ingen lang tankestreg** (em/en dash) i teksten. Brug kolon, komma, punktum eller parentes.
 - **Sprog**: dansk.
 - **Links frem for gentagelse**: eksisterende arkitektur- og indlæsningssider linkes, ikke kopieres.
+- **Begrundelser med belæg**: hver "hvorfor" skal kunne spores til en kilde: en Jira-opgave, en beslutning, en profilering eller koden. Kan du ikke pege på kilden, så formulér ikke selv en årsag. Link til den side, hvor valget er truffet, eller skriv at begrundelsen er uafklaret.
 - **Diagrammer**: draw.io-makro med vedhæftet XML og preview-PNG der matcher hinanden.
 
 ## Filer i skillen
