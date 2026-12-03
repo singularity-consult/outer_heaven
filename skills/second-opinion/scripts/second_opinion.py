@@ -860,11 +860,11 @@ def parse_findings(
 # --------------------------------------------------------------------------
 
 # Words that make a summary sentence evaluative in the positive sense. Matched
-# case-insensitively as whole words (a phrase matches as a whole). A hit right
-# after a negation ("not", "never", "no", "hardly", or a word ending in "n't")
-# is not counted, so "the date is not correct" is no praise. The list is
-# deliberately short and crude: it is a deterministic net, not a judge, and
-# the reviewer adds what it misses with --extra-defect.
+# case-insensitively as whole words (a phrase matches as a whole). A hit is not
+# counted when one of the two words before it is a negation ("not", "never",
+# "no", "hardly", or a word ending in "n't"), so "the date is not correct" is
+# no praise. The list is deliberately short and crude: it is a deterministic
+# net, not a judge, and the reviewer adds what it misses with --extra-defect.
 PRAISE_LEXICON: tuple[str, ...] = (
     "sound", "good", "correct", "accurate", "well done", "well-founded", "well-reasoned", "solid",
     "strong", "robust", "excellent", "sensible", "reasonable", "realistic", "thorough", "comprehensive",
@@ -892,7 +892,7 @@ def _blank(value: Any) -> bool:
 
 
 def _is_praise(sentence: str) -> bool:
-    """True when the sentence holds a lexicon word that no negation directly precedes."""
+    """True when the sentence holds a lexicon word with no negation in the two words before it."""
     for match in _PRAISE_RE.finditer(sentence):
         before = re.findall(r"[\w']+", sentence[: match.start()].lower())[-2:]
         if not any(word in _NEGATIONS or word.endswith("n't") for word in before):

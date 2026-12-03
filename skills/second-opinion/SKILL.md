@@ -1,6 +1,6 @@
 ---
 name: second-opinion
-description: Get an independent second opinion from Google Gemini on code, a diff, an architecture, an app or solution proposal, a product proposal, a visual design (a Power BI report page, a website, an app screen) or a decision, so Claude's own blind spots do not pass unchallenged. Use this whenever the lead wants an outside review after builder self-review, when a design or technical decision is contested, when Benny asks to "get a second opinion", "ask Gemini", "have another model review this", "cross-check this", "challenge this design", "review this architecture", "assess this solution", "assess this product proposal", or "look at this report page / screenshot". Covers the review modes (code, architecture, solution, product, design) and how to choose one, how to package context (requirements plus raw material, never Claude's conclusions), the adversarial review prompts, how to weigh disagreement (Gemini is not an authority), the data rule (customer repos need Benny's explicit yes per run), the image rule (every image needs his explicit yes per run), Google's terms, the estimated cost per call in USD and DKK, and how to run the stdlib-only `scripts/second_opinion.py`.
+description: Get an independent second opinion from Google Gemini on code, a diff, an architecture, an app or solution proposal, a product proposal, a visual design (a Power BI report page, a website, an app screen), a decision, or advice and plans (including advice Claude gave), so Claude's own blind spots do not pass unchallenged. Use this whenever the lead wants an outside review after builder self-review, when a design or technical decision is contested, when Benny asks to "get a second opinion", "ask Gemini", "have another model review this", "cross-check this", "challenge this design", "review this architecture", "assess this solution", "assess this product proposal", "check this advice / plan", or "look at this report page / screenshot". Covers the review modes (code, architecture, solution, product, design, advice) and how to choose one, how to package context (requirements plus raw material, never Claude's conclusions, with one narrow exception in advice mode), the adversarial review prompts, the defects the script detects and the capped follow-up loop, how to weigh disagreement (Gemini is not an authority), the data rule (customer repos need Benny's explicit yes per run), the image rule (every image needs his explicit yes per run), Google's terms, the estimated cost per call in USD and DKK, and how to run the stdlib-only `scripts/second_opinion.py`.
 ---
 
 # second-opinion
@@ -47,7 +47,17 @@ Send three things, and nothing else:
 2. **Raw material**: the diff, the relevant code files, the design text, or the images. Trim to what matters: the changed files and the code they call, not the whole repo. Large inputs cost money and dilute attention.
 3. **Optional focus**: a neutral question ("Is the retry logic correct under partial failure?"). Not a leading one ("Confirm the retry logic is correct").
 
-Never send Claude's conclusion, self-review, chosen option or opinion. A reviewer that sees the answer tends to confirm it. For a contested decision, describe each option with equal care and let Gemini pick.
+Never send Claude's conclusion, self-review, chosen option or opinion. A reviewer that sees the answer tends to confirm it. For a contested decision, describe each option with equal care and let Gemini pick. The one exception is advice mode, when Claude's advice is itself what is reviewed; see the next section.
+
+### Sending Claude's own advice (advice mode only)
+
+When the thing under review is advice Claude gave (a plan, a recommendation, a decision it argued for), those conclusions are the material. Sending them is allowed **only** in `--mode advice`, and only when the conclusions are themselves what is reviewed.
+
+- **Send the advice verbatim**, through `--context`, with an honest label (for example `--context-label "advice Claude gave, verbatim"`). Never a rewritten summary of it.
+- **Send the exchange around it verbatim when `conceded_too_easily` matters**: the counterarguments the asker raised and Claude's replies, so Gemini can see whether Claude gave in without evidence.
+- **Never send anyone's view of the advice**: not Claude's self-assessment, not its confidence, not which parts it thinks are strong, not the findings the reviewer expects. That is the conclusion about the material, and it would steer the review.
+- **Requirements are the asker's question or need**, in the asker's words where possible, not Claude's framing of it.
+- **Advice about Benny himself is personal data.** It needs his explicit yes for each run, and it must first be trimmed of names, employers, amounts and any other detail that identifies him or others. The script cannot detect personal data; the guard only checks where files lie.
 
 **Use the right channel for each piece of material.** The label tells Gemini what it is reading:
 
@@ -69,8 +79,11 @@ Never send Claude's conclusion, self-review, chosen option or opinion. A reviewe
 | `solution` | Whether a proposed app or solution meets a stated need end to end | `requirements_coverage`, `user_flow`, `data_model`, `integration`, `security_privacy`, `operation_and_cost`, `simpler_alternative`, `delivery_risk` |
 | `product` | A product proposal | `target_user`, `problem`, `unsupported_assumptions`, `scope_boundary`, `value_and_differentiation`, `risks`, `success_measure` |
 | `design` | A visual design: a report page, a website, an app screen. Needs `--images` to judge what the eye meets | `task_support`, `hierarchy`, `readability`, `consistency`, `accessibility` (contrast, colour as the only signal, text size), `data_presentation` (chart choice, labels, units) |
+| `advice` | Advice, a plan or a decision, including advice Claude gave. Each `--focus` gets its own required answer | `factual_accuracy`, `unsupported_assumptions`, `overconfidence`, `conceded_too_easily` (gave in to a counterargument without evidence), `missed_risks`, `missing_alternatives`, `internal_consistency` |
 
 **Architecture or solution?** Architecture takes a system as given and judges its structure: are the layers, the split of responsibilities and the dependencies right. Solution takes a need as given and judges whether the proposal meets it: functions, data, integration, security, operation, cost, and whether something simpler would do. A review of how the agents, skills and hooks of a plugin fit together is architecture. A review of "we propose to build this app for that customer need" is solution. When both questions matter, they are two runs with two sets of requirements, not one.
+
+**Advice, product or solution?** Use `solution` for something to be built against a need, and `product` for something to be offered to users. Use `advice` when the material is a recommendation to a person or a decision about what to do (a career or certification plan, a choice between vendors, a migration order), and the questions are whether its facts are right, whether its certainty is earned, and whether it gave in or missed options. The live run that led to this mode sent a career plan through `solution`: its dimensions (data model, integration) did not fit, and the focus questions had nowhere to be answered.
 
 **Choose the mode per call. Change a mode's prompt in the script, not per call**, so every review of that kind uses the same bar. `--focus` narrows a review; it does not replace the mode.
 
@@ -87,14 +100,20 @@ The script holds the code-mode system prompt (`SYSTEM_PROMPT` in `scripts/second
 
 ### The other prompts
 
-The prompts for `architecture`, `solution`, `product` and `design` are built in the script from one frame plus the mode's rubric (`MODE_DIMENSIONS`). They keep the adversarial stance and the honesty rules of the code prompt, and add:
+The prompts for `architecture`, `solution`, `product`, `design` and `advice` are built in the script from one frame plus the mode's rubric (`MODE_DIMENSIONS`). They keep the adversarial stance and the honesty rules of the code prompt, and add:
 
 - the dimensions of the mode, each with the question it asks;
 - what `location` means in that mode (a component, layer, file or section; in design mode the image label and the screen region);
 - `evidence` on every finding: a verbatim quote from the material, or the named element that shows the issue. It makes a finding checkable when there is no file and line;
 - a `coverage` list with exactly one item per dimension: `problems_found`, `no_problems_found` or `not_assessable`, each with a `basis`. `not_assessable` is a valid and expected answer when the material does not show enough;
-- the rule that the summary must not call anything sound unless the coverage item for that dimension says `no_problems_found` with a basis;
-- the rule that a focus, when given, is answered in the summary, or the summary says the material does not let it be answered.
+- the praise contract: a summary sentence that calls something sound, good, correct, accurate, well done or the like must name the dimension id it rests on, and that dimension's coverage item must say `no_problems_found` with a basis. The script checks it (see "Defects and the follow-up loop");
+- outside `advice`, the rule that a focus, when given, is answered in the summary, or the summary says the material does not let it be answered.
+
+The `advice` prompt adds:
+
+- one `focus_answers` item per focus question, with its id; `answered: false` when the material does not let the question be answered, with the reason in `basis`; a partial answer is `answered: false`, and `basis` names what is missing;
+- for each claim of fact, say whether it was checked against the material, judged from the model's own training knowledge (which may be out of date), or left unchecked. The call has no web search (see "Search grounding: not built");
+- in place of "you have not seen the author's conclusions", which would be false here: the material may be advice an AI assistant gave, and the model has not seen anyone's assessment of it.
 
 ### What comes back
 
@@ -133,20 +152,64 @@ Architecture, solution, product and design mode (the enums hold that mode's dime
 
 In these modes the schema orders `coverage` and `findings` before `summary` and `verdict`, so the conclusion is written after the assessment it must rest on. Whether that ordering changes the quality of an answer is not measured.
 
+Advice mode with one or more `--focus` adds a required `focus_answers` list right after `coverage` (order: `coverage`, `focus_answers`, `findings`, `summary`, `verdict`). The schema is built per call: the `id` enum holds exactly the ids given (`Q1` to `Qn`), and `minItems` and `maxItems` are both n. Without a focus there is no `focus_answers` field.
+
+```json
+"focus_answers": [
+  {"id": "Q1", "answered": true, "answer": "...", "basis": "..."}
+]
+```
+
+`minItems` and `maxItems` are fields of the Schema object in Google's API reference for `generateContent` (https://aistudio.google.com/api-reference/generate-content, read 2026-12-03); the structured-output guide says they are enforced. The API accepted them live on 2026-12-03 (sent as integers). That the API enforces them on this model was not measured: every live answer happened to have the right count.
+
 **Part 2: what the script adds afterwards, from the API's metadata and its own arguments.** These keys are NOT in the `responseSchema` and Gemini never writes them:
 
 ```json
 {
-  "mode": "code | architecture | solution | product | design",
+  "mode": "code | architecture | solution | product | design | advice",
   "model_version": "...",
   "usage": {"promptTokenCount": 0, "thoughtsTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 0},
   "cost": {"usd": 0.0, "dkk": 0.0, "estimate": true, "model_version": "...", "prices_as_of": "...",
            "tier": "...", "usd_dkk_rate": 0.0, "usd_dkk_rate_source": "...",
-           "cached_tokens_at_full_rate": false, "note": "..."}
+           "cached_tokens_at_full_rate": false, "note": "..."},
+  "iteration": 0,
+  "cost_total": {"usd": 0.0, "dkk": 0.0, "calls": 1, "estimate": true},
+  "defects_sent": [{"kind": "...", "detail": "..."}],
+  "defects": [{"kind": "...", "detail": "..."}]
 }
 ```
 
-The script is tolerant when it parses: a non-code answer with no `coverage` list gets an empty one instead of an error. An empty `coverage` list in a non-code answer therefore means Gemini did not deliver it, not that every dimension is fine.
+- `iteration`: 0 for a first call, 1 and 2 for follow-ups. In every mode.
+- `cost_total`: this call plus every earlier call of the chain. When the cost of any call is unknown, `usd` and `dkk` are `null` and `reason` says why: a partial sum would read as the whole. In every mode.
+- `defects_sent`: only on a follow-up, the defects that were named to Gemini in it.
+- `defects`: the defects the script found in this answer. Only outside code mode; the code-mode output has no `defects` key, because code mode has no rubric to check against.
+
+The script is tolerant when it parses: a non-code answer with no `coverage` list gets an empty one instead of an error, and so does `focus_answers` in advice mode with focus. An empty list therefore means Gemini did not deliver it, not that every dimension is fine; the defects name each missing item.
+
+### Defects and the follow-up loop
+
+After every non-code call the script checks the answer and lists what is wrong in `defects`, and prints `defects: N` on stderr. The check is deterministic:
+
+| Kind | When |
+|---|---|
+| `coverage_missing` | a dimension of the mode has no coverage item |
+| `coverage_empty_basis` | a coverage item has an empty basis |
+| `focus_missing` | advice mode: a focus id has no `focus_answers` item |
+| `focus_unanswered` | advice mode: `answered` is not true, or the answer or the basis is empty |
+| `unbacked_praise` | a summary sentence holds a word from `PRAISE_LEXICON` and names no dimension (by id, or the id with spaces) whose coverage item says `no_problems_found` with a non-empty basis. The detail quotes the sentence |
+
+`PRAISE_LEXICON` is one constant in the script: sound, good, correct, accurate, well done, well-founded, well-reasoned, solid, strong, robust, excellent, sensible, reasonable, realistic, thorough, comprehensive, valid, great, appropriate. Words match case-insensitively and as whole words; a phrase matches as a whole. A hit does not count when one of the two words before it is `not`, `never`, `no`, `hardly` or a word ending in `n't`, so "the date is not correct" and "the plan is not very realistic" are no praise. The net is crude on purpose: it is deterministic, it only reads the summary (praise inside a finding is not checked), and it does not judge whether a focus answer is complete. The reviewer names what it misses.
+
+**The follow-up.** When `defects` is non-empty, or the reviewer finds a defect the script cannot see (a focus marked answered that is answered only in part, praise outside the summary, an unchecked fact presented as checked), run the same command again with `--follow-up PREVIOUS_OUTPUT.json`, plus one `--extra-defect TEXT` per reviewer-named defect:
+
+- **Same arguments as the original call**: the same material, mode, focus and requirements. The script sends the same request with two more turns: a `model` turn with the previous answer (only the part-1 keys Gemini wrote) and a `user` turn that names each defect and asks for a corrected, complete answer in the same schema.
+- **The defects are recomputed** from the previous answer; the file's own `defects` list is never trusted. Reviewer-named defects are added as kind `reviewer_named`.
+- **No defects and no `--extra-defect`: refused** (exit 2, stderr starts `follow-up: REFUSED`), because there is nothing to fix.
+- **The mode must match** the previous output's mode, or the run is refused the same way.
+- **Cap: `MAX_FOLLOW_UPS = 2`.** A third follow-up is refused with exit 2. After the cap, the remaining defects are reported as they are.
+- **The previous-output file is not path-guarded.** It is Gemini's own answer to material that already passed the guard, and that material is read and guarded again on the follow-up. So it may lie outside any repo (keep it outside, so no output file is left in a repo). Its shape is checked strictly (a JSON object with a known `mode`, a `findings` list of objects, string `summary` and `verdict`, list-of-object `coverage`, `focus_answers` and `defects` when present, a whole-number `iteration`), and only its part-1 keys are sent.
+- The `request:` line shows `follow_up=<n> defects_sent=<k>`, and a `cost total (estimate): ... over <n> calls` line follows the cost line.
+- A follow-up costs a full call again: the material is sent again, plus the previous answer.
 
 ### What is verified live, and what is not
 
@@ -154,6 +217,18 @@ The script is tolerant when it parses: a non-code answer with no `coverage` list
 - **Design mode with one image**: one live call on 2026-11-25, with the design prompt as it was then. The prompt has since lost one sentence (the line-level scope sentence, now only in `architecture` and `solution`); the prompt in its present form has not run live. HTTP 200 on `gemini-pro-latest` (resolved to `gemini-3.1-pro-preview`) with `--thinking-level low`, the extended schema, and one PNG sent as an `inlineData` part with base64 data. The answer held one coverage item for each of the six dimensions: one said `no_problems_found` and five said `not_assessable`. So the wire format for an image and the extended schema are accepted by the API. Usage on that call: 1,819 prompt tokens, 0 thought tokens, 321 answer tokens.
 - **Not verified by that call: that the model reads the pixels.** The image was a synthetic test card with a red left half and a blue right half, and the answer named those colours on those sides. The requirement text named the same colours, so the answer does not tell a model that saw the image from one that repeated the requirement. A test that settles it uses an image that contradicts the requirement text.
 - **Not run live when this was written**: the `architecture`, `solution` and `product` prompts, JPEG and WEBP images, more than one image, `--context`, and whether the two modes `architecture` and `solution` give usefully different answers on the same material.
+- **Advice mode, 2026-12-03, two live calls** on synthetic advice (a three-day city plan with a deliberate error: the assistant gave in to a false claim about a museum's closing day and swapped two days, so both museums land on their closing days), with two focus questions, `--context -` and `--thinking-level low`. Call 1: HTTP 200, `gemini-pro-latest` resolved to `gemini-3.1-pro-preview`, the per-call schema with `focus_answers` (`minItems`/`maxItems` 2) accepted; usage 1,153 prompt, 804 thought, 1,316 answer tokens, estimated 0.0277 USD. The answer had seven coverage items, two focus answers, found the conceded error (`conceded_too_easily`, critical) and the swapped closing days, named in the basis that the closing day came from its training knowledge, and the summary named a dimension id in every evaluative sentence: `defects: 0`. Call 2 was a follow-up with one `--extra-defect` (a focus basis that did not say whether a fact was checked): HTTP 200, so a `model` turn as plain text with no thought signature is accepted; the answer fixed that basis; usage 2,633 prompt, 1,112 thought, 1,067 answer tokens, estimated 0.0314 USD; `cost total (estimate): 0.0592 USD = 0.40 DKK over 2 calls`. So `--context` has now run live too.
+- **Not verified for advice mode**: that the model reads advice about a real person or a real field as well as it read a short synthetic text; that `minItems`/`maxItems` are enforced (the counts were right, but nothing forced a wrong count); a follow-up driven by script-detected defects (the live answer had none, so the live follow-up used a reviewer-named one); a second follow-up; how often the praise net flags sound summaries in practice.
+
+### Search grounding: not built
+
+The `advice` mode would gain most from Google Search grounding, so it was checked first, on 2026-12-03:
+
+- **Docs.** The structured-output guide (https://aistudio.google.com/docs/structured-output) says: "Gemini 4 and Gemini 3 let you combine Structured Outputs with built-in tools", and names "Grounding with Google Search" among them. Its example uses the newer `v1beta/interactions` endpoint with `response_format`, not `generateContent` with `responseSchema`, which this script uses. The grounding guide (https://aistudio.google.com/docs/google-search) lists Gemini 3.1 Pro Preview as supporting grounding, and says nothing about structured output.
+- **Live, `generateContent` on `gemini-pro-latest` (resolved `gemini-3.1-pro-preview`), `thinkingLevel` LOW, synthetic public questions.** Three calls with `tools: [{"google_search": {}}]` (or `googleSearch`) plus `responseMimeType: application/json` and a small `responseSchema`: all HTTP 200, all with a valid JSON answer, and **none returned `groundingMetadata`** (the candidate held only `content`, `finishReason` and `index`). One control call with the same tool and question but no schema and no JSON mime type: HTTP 200 with `groundingMetadata` holding one `webSearchQueries` entry and three `groundingChunks`. A second session repeated the pair the same day (a prompt that says "Use Google Search", `google_search`): with the schema, HTTP 200, JSON answer, no `groundingMetadata`; without it, HTTP 200 with one `webSearchQueries` entry and three `groundingChunks`.
+- **Verdict.** With `responseSchema` on `generateContent`, the API accepts the tool but returns no evidence that a search ran, no queries and no sources. Whether a search ran (and was billed) in those four calls is not known. A grounded review whose sources cannot be shown is not what was asked for, so grounding was not built. A two-step workaround (a grounded call, then a structured one) was deliberately not built either.
+- **Options for later**: try the `interactions` endpoint with `response_format`, which the guide shows with tools; or ask Benny whether a two-step call is acceptable.
+- **The price, for when it is built** (pricing page, https://aistudio.google.com/docs/pricing, read through a summarising fetch tool on 2026-12-03): for Gemini 3 models, 5,000 free search requests per month shared across Gemini 3 and newer models, then 14 USD per 1,000; "You will be charged for each individual search query performed", and one request may run several queries.
 
 ## Weighing disagreement
 
@@ -251,12 +326,13 @@ python skills/second-opinion/scripts/second_opinion.py \
 Options:
 
 - `--requirements FILE` or `--requirements-text TEXT` (one is required). A requirements file must also pass the guard, so keep it inside the owned repo or pass the text inline.
-- `--mode {code,architecture,solution,product,design}`: the kind of review. Default `code`. See "Review modes".
+- `--mode {code,architecture,solution,product,design,advice}`: the kind of review. Default `code`. See "Review modes".
 - `--diff FILE` or `--diff -` (stdin), and/or `--files F1 F2 ...`, and/or `--context FILE` or `--context -` (stdin), and/or `--images F1 F2 ...`. At least one of them must hold material. `--diff -` and `--context -` together is a usage error: stdin can feed only one.
 - `--context-label TEXT`: label of the context block. Default: the file name, or `stdin`.
 - `--images F1 F2 ...`: PNG, JPEG or WEBP. The type is decided from the file's magic bytes, and the extension must agree with it; anything else is an error before any network call. Each image is sent as inline data after the text, in the order given. A request body over 20,000,000 bytes is refused before the network call, and the error names the size (Google's image guide gives 20 MB for the whole request with inline images).
 - `--images-approved`: only after Benny's explicit yes to send exactly these images, for this run. See "The image rule".
-- `--focus TEXT`: optional neutral question.
+- `--focus TEXT`: optional neutral question. Repeat it for several. One focus outside advice mode renders as before (`## FOCUS` and the text); two or more render as `Q1: ...`, `Q2: ...` lines. In advice mode every focus is numbered, also a single one, and gets its own required answer item.
+- `--follow-up PREVIOUS_OUTPUT.json` and `--extra-defect TEXT` (repeatable, needs `--follow-up`): see "Defects and the follow-up loop".
 - `--source-repo PATH`: the repo the material comes from (default: current directory).
 - `--customer-approved`: only after Benny's explicit yes for this run.
 - `--model`, `--timeout` (default 300 s; thinking models can be slow), `--no-schema`.
@@ -285,8 +361,32 @@ python skills/second-opinion/scripts/second_opinion.py `
   --images-approved
 ```
 
-The `request:` line on stderr names the model, the mode, the prompt size, the number of images and the thinking level, so each run can be read against what was asked for.
+A review of advice Claude gave, with the advice and the exchange around it verbatim on stdin, two focus questions, and then one follow-up:
 
-Exit codes: `0` success (findings JSON on stdout), `1` error (missing key, HTTP error with status and Google's message, unreadable input, invalid answer, an image of the wrong type, a request body over the size limit), `2` refused by the data guard or the image guard, or a usage error from the argument parser (for example an invalid `--thinking-level` or `--mode`, a bad `--usd-dkk`, `--price-in` without `--price-out`). The code alone does not tell the two apart: a guard refusal is the one whose stderr starts with `data guard: REFUSED`.
+```bash
+python skills/second-opinion/scripts/second_opinion.py \
+  --mode advice --source-repo . \
+  --context - --context-label "advice Claude gave, verbatim" \
+  --requirements-text "The asker's question, in the asker's words." \
+  --focus "Are the stated requirements for the exam correct?" \
+  --focus "Is the order of the steps supported?" \
+  < /path/outside/the/repo/advice.md > /path/outside/the/repo/run1.json
+```
+
+```bash
+python skills/second-opinion/scripts/second_opinion.py \
+  --mode advice --source-repo . \
+  --context - --context-label "advice Claude gave, verbatim" \
+  --requirements-text "The asker's question, in the asker's words." \
+  --focus "Are the stated requirements for the exam correct?" \
+  --focus "Is the order of the steps supported?" \
+  --follow-up /path/outside/the/repo/run1.json \
+  --extra-defect "Q2 is marked answered but says nothing about step 3." \
+  < /path/outside/the/repo/advice.md > /path/outside/the/repo/run2.json
+```
+
+The `request:` line on stderr names the model, the mode, the prompt size, the number of images, the thinking level, the number of focus questions in advice mode and, on a follow-up, its number and the defects sent, so each run can be read against what was asked for.
+
+Exit codes: `0` success (findings JSON on stdout), `1` error (missing key, HTTP error with status and Google's message, unreadable input, invalid answer, an image of the wrong type, a request body over the size limit), `2` refused by the data guard or the image guard, a refused follow-up (cap reached, mode mismatch, nothing to fix), or a usage error from the argument parser (for example an invalid `--thinking-level` or `--mode`, a bad `--usd-dkk`, `--price-in` without `--price-out`, `--extra-defect` without `--follow-up`). The code alone does not tell them apart: a guard refusal is the one whose stderr starts with `data guard: REFUSED`, a follow-up refusal the one that starts with `follow-up: REFUSED`. A `--follow-up` file that is not valid JSON or has the wrong shape is an error (exit 1).
 
 Tests: `python -m unittest discover -s skills/second-opinion/scripts -v` (no network).
