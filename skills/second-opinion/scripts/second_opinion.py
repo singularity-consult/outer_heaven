@@ -27,6 +27,7 @@ import copy
 import json
 import math
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -153,6 +154,17 @@ MODE_DIMENSIONS: dict[str, list[tuple[str, str]]] = {
         ("accessibility", "contrast, colour as the only signal, text size"),
         ("data_presentation", "chart choice, labels, units, scales, and whether the numbers can be misread"),
     ],
+    "advice": [
+        ("factual_accuracy", "are the claims of fact (dates, prices, names, requirements, rules) correct; "
+         "verify each one where you can and say which ones you could not verify"),
+        ("unsupported_assumptions", "what the advice takes for granted that the material gives no support for"),
+        ("overconfidence", "where is certainty stated beyond what the basis supports"),
+        ("conceded_too_easily", "did the author give in to a counterargument without evidence for that "
+         "counterargument"),
+        ("missed_risks", "what can go wrong if the advice is followed, that the advice does not name"),
+        ("missing_alternatives", "which reasonable options the advice does not consider"),
+        ("internal_consistency", "do parts of the advice contradict each other or the stated need"),
+    ],
 }
 
 MODES = [DEFAULT_MODE, *MODE_DIMENSIONS]
@@ -184,6 +196,12 @@ _MODE_FRAMING: dict[str, tuple[str, str, str]] = {
         "the image label and the screen region or visual (for example `image 1, top-left chart`), or the "
         "file and section for text material",
     ),
+    "advice": (
+        "advice, a plan or a decision, including advice an AI assistant gave",
+        "the advice as a basis for a decision (its facts, assumptions, certainty, risks and options), "
+        "not its wording",
+        "the statement or the section of the advice the finding is about",
+    ),
 }
 
 # Modes whose material is made of files, where a reviewer can slide down to
@@ -200,7 +218,37 @@ _MODE_EXTRA_RULES: dict[str, list[str]] = {
         "see. A dimension you cannot judge because an image is missing, too small or unclear is "
         "not_assessable.",
     ],
+    "advice": [
+        "You have no web search in this call. For each claim of fact you rely on, say in the basis or the "
+        "finding whether you checked it against the material, judged it from your own training knowledge "
+        "(say so, and that it may be out of date), or left it unchecked.",
+    ],
 }
+
+# Mode with one required answer item per focus question (see _focus_answers_schema).
+ADVICE_MODE = "advice"
+
+# How a non-code prompt tells the model to handle the focus.
+_FOCUS_RULE_IN_SUMMARY = (
+    "- If a FOCUS is given, answer it in the summary, or say that the material does not let you answer it.\n"
+)
+_FOCUS_RULE_PER_QUESTION = (
+    "- Each FOCUS question has an id (Q1, Q2 and so on). Give exactly one `focus_answers` item for every "
+    "question, with that id.\n"
+    "- `answered` is false when the material does not let you answer the question; then `basis` says why. "
+    "A partial answer is `answered: false`, and `basis` names what is missing.\n"
+    "- `basis` names what in the material the answer rests on, and for each fact whether you checked it "
+    "or it is unchecked.\n"
+)
+
+# The last rule: what the model has and has not seen. In advice mode the
+# material may itself be an assistant's conclusions, so the code-review
+# wording ("you have not seen the author's conclusions") would be false.
+_RULE_NOT_SEEN = "- You have not seen the author's own review or conclusions. Do not guess them.\n"
+_RULE_NOT_SEEN_ADVICE = (
+    "- The material may be advice an AI assistant gave. Judge it as advice. You have not seen anyone's "
+    "assessment of it. Do not guess one.\n"
+)
 
 
 def _build_mode_prompt(mode: str) -> str:
@@ -209,6 +257,8 @@ def _build_mode_prompt(mode: str) -> str:
     dimensions = ";\n".join(f"- {name}: {question}" for name, question in MODE_DIMENSIONS[mode])
     extra = "".join(f"- {rule}\n" for rule in _MODE_EXTRA_RULES.get(mode, []))
     line_level_scope = _LINE_LEVEL_SCOPE if mode in _LINE_LEVEL_SCOPE_MODES else ""
+    focus_rule = _FOCUS_RULE_PER_QUESTION if mode == ADVICE_MODE else _FOCUS_RULE_IN_SUMMARY
+    not_seen = _RULE_NOT_SEEN_ADVICE if mode == ADVICE_MODE else _RULE_NOT_SEEN
     return (
         f"You are an independent senior reviewer giving a second opinion on {subject}. You are "
         "adversarial by design: your job is to find what is wrong, missing or risky, "
@@ -238,25 +288,72 @@ def _build_mode_prompt(mode: str) -> str:
         "the material the assessment rests on, or why the dimension could not be assessed.\n"
         "- not_assessable is a valid and expected answer when the material does not show enough to "
         "judge a dimension. Do not guess to fill it.\n"
-        "- The summary must not call anything sound, good or well done unless the coverage item for "
-        "that dimension says no_problems_found with a basis.\n"
-        "- If a FOCUS is given, answer it in the summary, or say that the material does not let you "
-        "answer it.\n"
+        "- The summary must not call anything sound, good, correct, accurate, well done or the like "
+        "unless that same sentence names the dimension id the praise rests on, and the coverage item "
+        "for that dimension says no_problems_found with a basis. A sentence of praise without a "
+        "dimension id is treated as unbacked.\n"
+        f"{focus_rule}"
         "\n"
         "Rules:\n"
-        "- You have not seen the author's own review or conclusions. Do not guess them.\n"
+        f"{not_seen}"
         "- Answer in English, as JSON matching the response schema."
     )
 
 
-def _build_mode_schema(mode: str) -> dict[str, Any]:
+def focus_ids_for(focus: Sequence[str]) -> list[str]:
+    """Ids of the focus questions in the order given: Q1, Q2, ..."""
+    return [f"Q{number}" for number in range(1, len(focus) + 1)]
+
+
+def _focus_answers_schema(focus_ids: Sequence[str]) -> dict[str, Any]:
+    """One required answer item per focus id, and exactly that many items.
+
+    minItems and maxItems are fields of the Schema object in Google's API
+    reference for generateContent (typed there as int64 in string form).
+    They are sent as integers, which the API accepted in a live call on
+    2026-12-03; that the API enforces them was not measured.
+    """
+    count = len(focus_ids)
+    return {
+        "type": "ARRAY",
+        "minItems": count,
+        "maxItems": count,
+        "items": {
+            "type": "OBJECT",
+            "properties": {
+                "id": {"type": "STRING", "enum": list(focus_ids)},
+                "answered": {"type": "BOOLEAN"},
+                "answer": {"type": "STRING"},
+                "basis": {"type": "STRING"},
+            },
+            "required": ["id", "answered", "answer", "basis"],
+            "propertyOrdering": ["id", "answered", "answer", "basis"],
+        },
+    }
+
+
+def _build_mode_schema(mode: str, focus_ids: Sequence[str] = ()) -> dict[str, Any]:
     """Build the response schema of a non-code mode.
 
     Same finding fields as RESPONSE_SCHEMA plus `category` and `evidence`, and
     a top-level `coverage` list. Coverage and findings are ordered before the
     summary and the verdict, so the model writes the conclusion last.
+
+    In advice mode with focus questions, a required `focus_answers` list comes
+    right after `coverage`. Its id enum is exactly `focus_ids`, so the schema
+    is built per call.
     """
     dimension_ids = [name for name, _ in MODE_DIMENSIONS[mode]]
+    schema = _base_mode_schema(dimension_ids)
+    if mode == ADVICE_MODE and focus_ids:
+        schema["properties"]["focus_answers"] = _focus_answers_schema(focus_ids)
+        order = ["coverage", "focus_answers", "findings", "summary", "verdict"]
+        schema["required"] = list(order)
+        schema["propertyOrdering"] = list(order)
+    return schema
+
+
+def _base_mode_schema(dimension_ids: list[str]) -> dict[str, Any]:
     return {
         "type": "OBJECT",
         "properties": {
@@ -314,6 +411,13 @@ def _build_mode_schema(mode: str) -> dict[str, Any]:
         "required": ["coverage", "findings", "summary", "verdict"],
         "propertyOrdering": ["coverage", "findings", "summary", "verdict"],
     }
+
+
+def response_schema_for(mode: str, focus_ids: Sequence[str] = ()) -> dict[str, Any]:
+    """The schema to send: the fixed one, or in advice mode with focus a per-call one."""
+    if mode == ADVICE_MODE and focus_ids:
+        return _build_mode_schema(mode, focus_ids)
+    return RESPONSE_SCHEMAS[mode]
 
 
 SYSTEM_PROMPTS: dict[str, str] = {
@@ -559,20 +663,43 @@ def refusal_text(path_reasons: Sequence[str], images: Sequence[Path]) -> str:
 # --------------------------------------------------------------------------
 
 
+def clean_focus(focus: str | Sequence[str] | None) -> list[str]:
+    """Normalise --focus (None, one string, or the repeated list) to non-empty, stripped texts."""
+    if focus is None:
+        return []
+    items = [focus] if isinstance(focus, str) else list(focus)
+    return [item.strip() for item in items if item and item.strip()]
+
+
+def render_focus(focus: Sequence[str], numbered: bool) -> str:
+    """The text under `## FOCUS`.
+
+    One focus outside advice mode renders as the bare text, exactly as before
+    --focus was repeatable (the pinned code-mode request depends on it). Two
+    or more, or any focus in advice mode, render as `Q1: ...` lines.
+    """
+    if len(focus) == 1 and not numbered:
+        return focus[0]
+    return "\n".join(f"{qid}: {text}" for qid, text in zip(focus_ids_for(focus), focus))
+
+
 def build_user_prompt(
     requirements: str,
     material: list[tuple[str, str]],
-    focus: str | None,
+    focus: str | Sequence[str] | None,
     image_names: Sequence[str] = (),
+    numbered_focus: bool = False,
 ) -> str:
     """Assemble the user turn: requirements, optional focus, then raw material.
 
     Images are not text, so the prompt only lists them by label
     (`image 1: <file name>`), in the order their parts follow the text part.
+    `numbered_focus` (advice mode) gives every focus an id, also a single one.
     """
     sections = ["## REQUIREMENTS", requirements.strip() or "(none given)"]
-    if focus:
-        sections += ["## FOCUS", focus.strip()]
+    focus_items = clean_focus(focus)
+    if focus_items:
+        sections += ["## FOCUS", render_focus(focus_items, numbered_focus)]
     sections.append("## MATERIAL")
     for label, content in material:
         sections += [f"### {label}", "```", content.rstrip(), "```"]
@@ -629,6 +756,8 @@ def build_payload(
     thinking_level: str | None = None,
     mode: str = DEFAULT_MODE,
     images: Sequence[ImagePart] = (),
+    focus_ids: Sequence[str] = (),
+    follow_up: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build the generateContent request body.
 
@@ -636,12 +765,15 @@ def build_payload(
     `thinkingConfig` key is sent at all, so the model's own default applies.
     `mode` selects the system prompt and the response schema. Each image
     becomes an `inlineData` part after the text part, in the order given.
+    `focus_ids` (advice mode) adds the per-call `focus_answers` field.
+    `follow_up` is (previous answer JSON, follow-up text): two more turns,
+    a `model` turn and a `user` turn, after the original user turn.
     """
     if mode not in SYSTEM_PROMPTS:
         raise SecondOpinionError(f"unknown mode '{mode}' (choose from: {', '.join(MODES)})")
     generation_config: dict[str, Any] = {"responseMimeType": "application/json"}
     if use_schema:
-        generation_config["responseSchema"] = RESPONSE_SCHEMAS[mode]
+        generation_config["responseSchema"] = response_schema_for(mode, focus_ids)
     if thinking_level is not None:
         if thinking_level not in THINKING_LEVELS:
             raise SecondOpinionError(
@@ -652,9 +784,14 @@ def build_payload(
     for image in images:
         encoded = base64.b64encode(image.data).decode("ascii")
         parts.append({"inlineData": {"mimeType": image.mime_type, "data": encoded}})
+    contents: list[dict[str, Any]] = [{"role": "user", "parts": parts}]
+    if follow_up is not None:
+        previous_answer, follow_up_text = follow_up
+        contents.append({"role": "model", "parts": [{"text": previous_answer}]})
+        contents.append({"role": "user", "parts": [{"text": follow_up_text}]})
     return {
         "systemInstruction": {"parts": [{"text": SYSTEM_PROMPTS[mode]}]},
-        "contents": [{"role": "user", "parts": parts}],
+        "contents": contents,
         "generationConfig": generation_config,
     }
 
@@ -690,11 +827,14 @@ def extract_text(response: dict[str, Any]) -> str:
     return text
 
 
-def parse_findings(response: dict[str, Any], mode: str = DEFAULT_MODE) -> dict[str, Any]:
+def parse_findings(
+    response: dict[str, Any], mode: str = DEFAULT_MODE, focus_ids: Sequence[str] = ()
+) -> dict[str, Any]:
     """Parse the model's JSON answer and check it has the expected shape.
 
     Tolerant on purpose: outside code mode a missing or malformed `coverage`
-    becomes an empty list instead of an error.
+    becomes an empty list instead of an error, and so does `focus_answers` in
+    advice mode with focus. The defects then name what is missing.
     """
     text = extract_text(response)
     try:
@@ -710,7 +850,228 @@ def parse_findings(response: dict[str, Any], mode: str = DEFAULT_MODE) -> dict[s
     answer.setdefault("summary", "")
     if mode != DEFAULT_MODE and not isinstance(answer.get("coverage"), list):
         answer["coverage"] = []
+    if focus_ids and mode == ADVICE_MODE and not isinstance(answer.get("focus_answers"), list):
+        answer["focus_answers"] = []
     return answer
+
+
+# --------------------------------------------------------------------------
+# Defects: what the script can see is wrong with an answer (pure)
+# --------------------------------------------------------------------------
+
+# Words that make a summary sentence evaluative in the positive sense. Matched
+# case-insensitively as whole words (a phrase matches as a whole). A hit is not
+# counted when one of the two words before it is a negation ("not", "never",
+# "no", "hardly", or a word ending in "n't"), so "the date is not correct" is
+# no praise. The list is deliberately short and crude: it is a deterministic
+# net, not a judge, and the reviewer adds what it misses with --extra-defect.
+PRAISE_LEXICON: tuple[str, ...] = (
+    "sound", "good", "correct", "accurate", "well done", "well-founded", "well-reasoned", "solid",
+    "strong", "robust", "excellent", "sensible", "reasonable", "realistic", "thorough", "comprehensive",
+    "valid", "great", "appropriate",
+)
+_NEGATIONS = frozenset({"not", "never", "no", "hardly"})
+
+DEFECT_KINDS = (
+    "coverage_missing",
+    "coverage_empty_basis",
+    "focus_missing",
+    "focus_unanswered",
+    "unbacked_praise",
+)
+
+_PRAISE_RE = re.compile(
+    r"\b(" + "|".join(re.escape(word) for word in sorted(PRAISE_LEXICON, key=len, reverse=True)) + r")\b",
+    re.IGNORECASE,
+)
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def _blank(value: Any) -> bool:
+    return not isinstance(value, str) or not value.strip()
+
+
+def _is_praise(sentence: str) -> bool:
+    """True when the sentence holds a lexicon word with no negation in the two words before it."""
+    for match in _PRAISE_RE.finditer(sentence):
+        before = re.findall(r"[\w']+", sentence[: match.start()].lower())[-2:]
+        if not any(word in _NEGATIONS or word.endswith("n't") for word in before):
+            return True
+    return False
+
+
+def _names_dimension(sentence: str, dimension: str) -> bool:
+    """The id as a whole word, or the id with spaces for underscores."""
+    lowered = sentence.lower()
+    spellings = {dimension, dimension.replace("_", " ")}
+    return any(re.search(rf"\b{re.escape(spelling)}\b", lowered) for spelling in spellings)
+
+
+def detect_defects(answer: Mapping[str, Any], mode: str, focus_ids: Sequence[str] = ()) -> list[dict[str, str]]:
+    """List what is wrong with a non-code answer, deterministically.
+
+    Kinds (DEFECT_KINDS): a dimension with no coverage item, a coverage item
+    with an empty basis, a focus id with no answer item, a focus item that
+    is not answered (answered false, or an empty answer or basis), and a
+    summary sentence with a praise word that names no dimension whose
+    coverage item says no_problems_found with a non-empty basis. Code mode
+    has no rubric, so it has no defects.
+    """
+    if mode == DEFAULT_MODE:
+        return []
+    defects: list[dict[str, str]] = []
+    coverage = [item for item in answer.get("coverage") or [] if isinstance(item, Mapping)]
+    covered = {item.get("dimension") for item in coverage}
+    for dimension, _ in MODE_DIMENSIONS[mode]:
+        if dimension not in covered:
+            defects.append({"kind": "coverage_missing", "detail": f"no coverage item for dimension '{dimension}'"})
+    for item in coverage:
+        if _blank(item.get("basis")):
+            defects.append({
+                "kind": "coverage_empty_basis",
+                "detail": f"the coverage item for '{item.get('dimension')}' has an empty basis",
+            })
+    if mode == ADVICE_MODE and focus_ids:
+        focus_items = [item for item in answer.get("focus_answers") or [] if isinstance(item, Mapping)]
+        by_id = {item.get("id"): item for item in focus_items}
+        for qid in focus_ids:
+            item = by_id.get(qid)
+            if item is None:
+                defects.append({"kind": "focus_missing", "detail": f"no focus_answers item for {qid}"})
+                continue
+            problems = []
+            if item.get("answered") is not True:
+                problems.append("answered is not true")
+            if _blank(item.get("answer")):
+                problems.append("the answer is empty")
+            if _blank(item.get("basis")):
+                problems.append("the basis is empty")
+            if problems:
+                basis = item.get("basis") if not _blank(item.get("basis")) else ""
+                detail = f"{qid}: " + ", ".join(problems)
+                if basis:
+                    detail += f" (basis given: {basis.strip()})"
+                defects.append({"kind": "focus_unanswered", "detail": detail})
+    backed = {
+        item.get("dimension")
+        for item in coverage
+        if item.get("assessment") == "no_problems_found" and not _blank(item.get("basis"))
+    }
+    summary = answer.get("summary") if isinstance(answer.get("summary"), str) else ""
+    for sentence in _SENTENCE_SPLIT_RE.split(summary.strip()):
+        if sentence and _is_praise(sentence) and not any(_names_dimension(sentence, d) for d in backed):
+            defects.append({"kind": "unbacked_praise", "detail": f"summary sentence: \"{sentence}\""})
+    return defects
+
+
+# --------------------------------------------------------------------------
+# Follow-up: send an answer back with its defects named (pure)
+# --------------------------------------------------------------------------
+
+MAX_FOLLOW_UPS = 2
+
+# The keys Gemini writes (part 1). Only these go back in the model turn;
+# everything the script added (part 2) stays out.
+_PART1_KEYS_CODE = ("verdict", "summary", "findings")
+_PART1_KEYS_MODE = ("coverage", "focus_answers", "findings", "summary", "verdict")
+
+
+class FollowUpRefusal(Exception):
+    """A follow-up that may not be sent: cap reached, mode mismatch, nothing to fix."""
+
+
+def part1_of(answer: Mapping[str, Any], mode: str) -> dict[str, Any]:
+    """The part-1 keys of an output, in schema order, and nothing else."""
+    keys = _PART1_KEYS_CODE if mode == DEFAULT_MODE else _PART1_KEYS_MODE
+    return {key: answer[key] for key in keys if key in answer}
+
+
+def validate_previous_output(previous: Any) -> dict[str, Any]:
+    """Check that a --follow-up file has the shape this script writes.
+
+    The file is Gemini's own earlier answer plus the script's part 2, not new
+    material, so it is not path-guarded; but it is sent back to Gemini, so its
+    shape is checked strictly before any part of it is used.
+    """
+    if not isinstance(previous, dict):
+        raise SecondOpinionError("--follow-up file is not a JSON object")
+    if previous.get("mode") not in MODES:
+        raise SecondOpinionError("--follow-up file has no valid 'mode' (is it an output of this script?)")
+    if not isinstance(previous.get("findings"), list) or not all(isinstance(f, dict) for f in previous["findings"]):
+        raise SecondOpinionError("--follow-up file lacks a 'findings' list of objects")
+    if not isinstance(previous.get("summary"), str) or not isinstance(previous.get("verdict"), str):
+        raise SecondOpinionError("--follow-up file lacks a string 'summary' and 'verdict'")
+    for key in ("coverage", "focus_answers", "defects"):
+        if key in previous and not (
+            isinstance(previous[key], list) and all(isinstance(item, dict) for item in previous[key])
+        ):
+            raise SecondOpinionError(f"--follow-up file: '{key}' is not a list of objects")
+    iteration = previous.get("iteration", 0)
+    if not isinstance(iteration, int) or isinstance(iteration, bool) or iteration < 0:
+        raise SecondOpinionError("--follow-up file: 'iteration' is not a whole number from 0")
+    return previous
+
+
+def check_follow_up(previous: Mapping[str, Any], mode: str, defects: Sequence[Mapping[str, str]]) -> int:
+    """Refuse a follow-up that may not be sent; return the new iteration number."""
+    if previous["mode"] != mode:
+        raise FollowUpRefusal(
+            f"the previous output is mode '{previous['mode']}' but this run is mode '{mode}'; "
+            "a follow-up must repeat the original arguments"
+        )
+    iteration = int(previous.get("iteration", 0)) + 1
+    if iteration > MAX_FOLLOW_UPS:
+        raise FollowUpRefusal(
+            f"the previous output is already follow-up {iteration - 1}; the cap is {MAX_FOLLOW_UPS} follow-ups "
+            "(MAX_FOLLOW_UPS). Report the remaining defects as they are"
+        )
+    if not defects:
+        raise FollowUpRefusal(
+            "nothing to fix: the script found no defects in the previous answer and no --extra-defect was given"
+        )
+    return iteration
+
+
+def build_follow_up_text(defects: Sequence[Mapping[str, str]]) -> str:
+    """The user turn of a follow-up: each defect named, and the ask."""
+    lines = "\n".join(f"- [{d['kind']}] {d['detail']}" for d in defects)
+    return (
+        "Your previous answer has these defects:\n"
+        f"{lines}\n\n"
+        "Give a corrected, complete answer in the same schema, to the same requirements, focus and material. "
+        "Fix each defect: give every missing item; give a basis where it is empty; answer each focus question "
+        "in full, or set answered to false and name in the basis what is missing; and for each sentence of "
+        "praise either name in that sentence the dimension id it rests on, with a coverage item that says "
+        "no_problems_found and a basis, or remove the praise. Keep what was right. Do not add praise to "
+        "make the answer look complete."
+    )
+
+
+def total_cost(this_cost: Mapping[str, Any], previous: Mapping[str, Any] | None) -> dict[str, Any]:
+    """This call's cost plus the previous output's cost_total (or its cost).
+
+    Null when any part is unknown, with a reason; a partial sum would read as
+    the whole.
+    """
+    parts: list[Mapping[str, Any]] = [this_cost]
+    calls = 1
+    if previous is not None:
+        earlier = previous.get("cost_total") or previous.get("cost")
+        if not isinstance(earlier, Mapping):
+            return {"usd": None, "dkk": None, "calls": None,
+                    "reason": "the previous output carries no cost or cost_total"}
+        parts.append(earlier)
+        calls += int(earlier.get("calls") or 1)
+    if any(not isinstance(part.get("usd"), (int, float)) or not isinstance(part.get("dkk"), (int, float))
+           for part in parts):
+        return {"usd": None, "dkk": None, "calls": calls,
+                "reason": "the cost of at least one call is unknown, so the total is unknown"}
+    return {
+        "usd": round(sum(part["usd"] for part in parts), 6),
+        "dkk": round(sum(part["dkk"] for part in parts), 4),
+        "calls": calls,
+        "estimate": True,
+    }
 
 
 def usage_lines(response: dict[str, Any]) -> list[str]:
@@ -844,6 +1205,13 @@ def cost_line(cost: Mapping[str, Any]) -> str:
     if cost["cached_tokens_at_full_rate"]:
         line += " | cached tokens priced at the full input rate (upper bound)"
     return line
+
+
+def cost_total_line(total: Mapping[str, Any]) -> str:
+    """Format the summed cost of a follow-up chain as one stderr line."""
+    if total["usd"] is None:
+        return f"cost total (estimate): unknown, {total['reason']}"
+    return f"cost total (estimate): {total['usd']:.4f} USD = {total['dkk']:.2f} DKK over {total['calls']} calls"
 
 
 def parse_positive_number(text: str, allow_zero: bool = False) -> float:
@@ -1034,7 +1402,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "kind of review, which selects the system prompt and the response schema "
             f"(default: {DEFAULT_MODE}): code for code and diffs, architecture for how one system is "
             "structured, solution for a proposed app or solution against a stated need, product for a "
-            "product proposal, design for a visual design (use --images)"
+            "product proposal, design for a visual design (use --images), advice for advice, a plan or a "
+            "decision, including advice an AI assistant gave"
         ),
     )
     parser.add_argument(
@@ -1057,7 +1426,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "Does not replace --customer-approved"
         ),
     )
-    parser.add_argument("--focus", help="optional question or focus for the reviewer")
+    parser.add_argument(
+        "--focus",
+        action="append",
+        default=[],
+        help=(
+            "optional neutral question or focus; repeat it for several. In advice mode each one gets an id "
+            "(Q1, Q2, ...) and its own required answer item"
+        ),
+    )
+    parser.add_argument(
+        "--follow-up",
+        type=Path,
+        metavar="PREVIOUS_OUTPUT.json",
+        help=(
+            "send the same request again with the previous output of this script as the model's answer and "
+            "the defects in it named; repeat the original arguments. At most "
+            f"{MAX_FOLLOW_UPS} follow-ups"
+        ),
+    )
+    parser.add_argument(
+        "--extra-defect",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="a defect the script cannot see, named by the reviewer (repeatable; needs --follow-up)",
+    )
     parser.add_argument(
         "--source-repo",
         type=Path,
@@ -1114,6 +1508,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--diff - and --context - cannot both read stdin; give one of them as a file")
     if args.context_label is not None and args.context is None:
         parser.error("--context-label needs --context")
+    if args.extra_defect and args.follow_up is None:
+        parser.error("--extra-defect needs --follow-up")
     try:
         args.usd_dkk_rate, args.usd_dkk_rate_source = resolve_usd_dkk(args.usd_dkk, os.environ)
     except ValueError as exc:
@@ -1162,13 +1558,45 @@ def run(args: argparse.Namespace) -> int:
         print("data guard: images released by --images-approved (inline data):", file=sys.stderr)
         for number, (path, image) in enumerate(zip(image_paths, images), start=1):
             print(f"  - image {number}: {path} ({len(image.data):,} bytes, {image.mime_type})", file=sys.stderr)
-    user_prompt = build_user_prompt(requirements, material, args.focus, [image.name for image in images])
+    focus = clean_focus(args.focus)
+    focus_ids = focus_ids_for(focus) if args.mode == ADVICE_MODE else []
+    user_prompt = build_user_prompt(
+        requirements,
+        material,
+        focus,
+        [image.name for image in images],
+        numbered_focus=args.mode == ADVICE_MODE,
+    )
+
+    # A follow-up file is not path-guarded: it is Gemini's own earlier answer
+    # to material that passed the guard, and that material is read and
+    # guarded again above. Its shape is checked, and only the part-1 keys
+    # Gemini wrote go back. The defects are recomputed, never read from it.
+    previous: dict[str, Any] | None = None
+    follow_up: tuple[str, str] | None = None
+    sent_defects: list[dict[str, str]] = []
+    iteration = 0
+    if args.follow_up is not None:
+        try:
+            raw = json.loads(args.follow_up.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise SecondOpinionError(f"--follow-up file is not valid JSON: {exc}") from exc
+        previous = validate_previous_output(raw)
+        sent_defects = detect_defects(previous, args.mode, focus_ids) + [
+            {"kind": "reviewer_named", "detail": text.strip()} for text in args.extra_defect if text.strip()
+        ]
+        iteration = check_follow_up(previous, args.mode, sent_defects)
+        previous_answer = json.dumps(part1_of(previous, args.mode), indent=2, ensure_ascii=False)
+        follow_up = (previous_answer, build_follow_up_text(sent_defects))
+
     payload = build_payload(
         user_prompt,
         use_schema=not args.no_schema,
         thinking_level=args.thinking_level,
         mode=args.mode,
         images=images,
+        focus_ids=focus_ids,
+        follow_up=follow_up,
     )
     if images:
         check_request_size(len(json.dumps(payload).encode("utf-8")))
@@ -1177,6 +1605,10 @@ def run(args: argparse.Namespace) -> int:
         request_line += f" images={len(images)}"
     if args.thinking_level is not None:
         request_line += f" thinking_level={args.thinking_level}"
+    if focus_ids:
+        request_line += f" focus={len(focus_ids)}"
+    if follow_up is not None:
+        request_line += f" follow_up={iteration} defects_sent={len(sent_defects)}"
     print(request_line, file=sys.stderr)
 
     if args.dry_run:
@@ -1199,12 +1631,23 @@ def run(args: argparse.Namespace) -> int:
         price_override=price_override,
     )
     print(cost_line(cost), file=sys.stderr)
-    answer = parse_findings(response, args.mode)
-    # Set by the script from API metadata; never part of the responseSchema.
+    cost_sum = total_cost(cost, previous)
+    if previous is not None:
+        print(cost_total_line(cost_sum), file=sys.stderr)
+    answer = parse_findings(response, args.mode, focus_ids)
+    # Set by the script from API metadata and its own checks; never part of
+    # the responseSchema.
     answer["mode"] = args.mode
     answer["model_version"] = model_version
     answer["usage"] = usage_counts(response)
     answer["cost"] = cost
+    answer["iteration"] = iteration
+    answer["cost_total"] = cost_sum
+    if previous is not None:
+        answer["defects_sent"] = sent_defects
+    if args.mode != DEFAULT_MODE:
+        answer["defects"] = detect_defects(answer, args.mode, focus_ids)
+        print(f"defects: {len(answer['defects'])}", file=sys.stderr)
     print(json.dumps(answer, indent=2, ensure_ascii=False))
     return 0
 
@@ -1219,6 +1662,9 @@ def main(argv: list[str] | None = None) -> int:
         return run(args)
     except GuardRefusal as exc:
         print(f"data guard: REFUSED, nothing was sent. {exc}", file=sys.stderr)
+        return 2
+    except FollowUpRefusal as exc:
+        print(f"follow-up: REFUSED, nothing was sent. {exc}", file=sys.stderr)
         return 2
     except SecondOpinionError as exc:
         print(f"error: {exc}", file=sys.stderr)
