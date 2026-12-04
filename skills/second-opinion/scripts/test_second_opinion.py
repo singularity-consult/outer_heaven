@@ -598,7 +598,7 @@ class ModeTests(OwnedRepoCase):
         self.assertIs(so.RESPONSE_SCHEMAS["code"], so.RESPONSE_SCHEMA)
 
     def test_modes(self) -> None:
-        self.assertEqual(so.MODES, ["code", "architecture", "solution", "product", "design"])
+        self.assertEqual(so.MODES, ["code", "architecture", "solution", "product", "design", "advice"])
         self.assertEqual(so.parse_args(["--requirements-text", "r"]).mode, "code")
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             so.parse_args(["--requirements-text", "r", "--mode", "poetry"])
@@ -626,6 +626,8 @@ class ModeTests(OwnedRepoCase):
                         "value_and_differentiation", "risks", "success_measure"],
             "design": ["task_support", "hierarchy", "readability", "consistency", "accessibility",
                        "data_presentation"],
+            "advice": ["factual_accuracy", "unsupported_assumptions", "overconfidence", "conceded_too_easily",
+                       "missed_risks", "missing_alternatives", "internal_consistency"],
         }
         self.assertEqual(set(expected), set(so.MODES) - {"code"})
         for mode, dimensions in expected.items():
@@ -897,6 +899,338 @@ class ImageTests(OwnedRepoCase):
         sent = call.call_args.args[1]
         self.assertEqual(base64.b64decode(sent["contents"][0]["parts"][1]["inlineData"]["data"]), PNG_BYTES)
         self.assertNotIn("NOT-A-REAL-KEY", out.getvalue() + err.getvalue())
+
+
+ADVICE_DIMENSIONS = [name for name, _ in so.MODE_DIMENSIONS["advice"]]
+
+
+def clean_advice_answer(focus_ids: tuple[str, ...] = ("Q1", "Q2")) -> dict:
+    """A synthetic advice answer with no defect: full coverage, every focus answered."""
+    return {
+        "coverage": [{"dimension": d, "assessment": "no_problems_found", "basis": f"section on {d}"}
+                     for d in ADVICE_DIMENSIONS],
+        "focus_answers": [{"id": q, "answered": True, "answer": "yes", "basis": "step 2"} for q in focus_ids],
+        "findings": [],
+        "summary": "The dates are correct (factual_accuracy). The plan has two steps.",
+        "verdict": "approve",
+    }
+
+
+class FocusRenderingTests(OwnedRepoCase):
+    def _prompt(self, *argv: str) -> str:
+        code, out, _ = self.run_main("--requirements-text", "r", "--files", "a.py", "--dry-run", *argv)
+        self.assertEqual(code, 0)
+        return json.loads(out)["contents"][0]["parts"][0]["text"]
+
+    def test_one_focus_outside_advice_renders_as_before(self) -> None:
+        for mode in ("code", "solution"):
+            with self.subTest(mode=mode):
+                prompt = self._prompt("--mode", mode, "--focus", "Is the value right?")
+                self.assertIn("## FOCUS\n\nIs the value right?\n\n## MATERIAL", prompt)
+                self.assertNotIn("Q1", prompt)
+        self.assertEqual(so.build_user_prompt("r", [], "x"), so.build_user_prompt("r", [], ["x"]))
+
+    def test_no_focus_has_no_section(self) -> None:
+        for mode in ("code", "advice"):
+            self.assertNotIn("## FOCUS", self._prompt("--mode", mode))
+
+    def test_several_focus_outside_advice_are_numbered(self) -> None:
+        prompt = self._prompt("--focus", "First?", "--focus", "Second?")
+        self.assertIn("## FOCUS\n\nQ1: First?\nQ2: Second?\n\n## MATERIAL", prompt)
+
+    def test_advice_numbers_even_a_single_focus(self) -> None:
+        prompt = self._prompt("--mode", "advice", "--focus", "Only?")
+        self.assertIn("## FOCUS\n\nQ1: Only?\n\n## MATERIAL", prompt)
+
+    def test_blank_focus_is_dropped(self) -> None:
+        self.assertEqual(so.clean_focus(["a", "  ", "", " b "]), ["a", "b"])
+        self.assertEqual(so.clean_focus(None), [])
+
+
+class AdviceSchemaTests(OwnedRepoCase):
+    def _schema(self, *focus: str) -> tuple[dict, str]:
+        argv = ["--requirements-text", "r", "--files", "a.py", "--dry-run", "--mode", "advice"]
+        for text in focus:
+            argv += ["--focus", text]
+        code, out, err = self.run_main(*argv)
+        self.assertEqual(code, 0)
+        return json.loads(out)["generationConfig"]["responseSchema"], err
+
+    def test_no_focus_means_no_focus_answers(self) -> None:
+        schema, err = self._schema()
+        self.assertNotIn("focus_answers", schema["properties"])
+        self.assertEqual(schema["propertyOrdering"], ["coverage", "findings", "summary", "verdict"])
+        self.assertEqual(schema, so.RESPONSE_SCHEMAS["advice"])
+        self.assertNotIn("focus=", err)
+
+    def test_one_and_three_focus(self) -> None:
+        for focus in (("a?",), ("a?", "b?", "c?")):
+            with self.subTest(n=len(focus)):
+                schema, err = self._schema(*focus)
+                ids = [f"Q{i}" for i in range(1, len(focus) + 1)]
+                order = ["coverage", "focus_answers", "findings", "summary", "verdict"]
+                self.assertEqual(schema["propertyOrdering"], order)
+                self.assertEqual(schema["required"], order)
+                answers = schema["properties"]["focus_answers"]
+                self.assertEqual(answers["minItems"], len(focus))
+                self.assertEqual(answers["maxItems"], len(focus))
+                item = answers["items"]
+                self.assertEqual(item["properties"]["id"]["enum"], ids)
+                self.assertEqual(item["properties"]["answered"], {"type": "BOOLEAN"})
+                self.assertEqual(item["required"], ["id", "answered", "answer", "basis"])
+                self.assertIn(f" focus={len(focus)}", err)
+        # The per-call schema never leaks into the shared one.
+        self.assertNotIn("focus_answers", so.RESPONSE_SCHEMAS["advice"]["properties"])
+
+    def test_focus_answers_only_in_advice(self) -> None:
+        code, out, _ = self.run_main("--requirements-text", "r", "--files", "a.py", "--dry-run",
+                                     "--mode", "product", "--focus", "a?", "--focus", "b?")
+        self.assertEqual(code, 0)
+        self.assertNotIn("focus_answers", json.loads(out)["generationConfig"]["responseSchema"]["properties"])
+
+    def test_advice_prompt_rules(self) -> None:
+        prompt = so.SYSTEM_PROMPTS["advice"]
+        self.assertIn("including advice an AI assistant gave", prompt)
+        self.assertIn("A partial answer is `answered: false`", prompt)
+        self.assertIn("You have no web search in this call", prompt)
+        self.assertNotIn("You have not seen the author's own review", prompt)
+        self.assertNotIn("focus_answers", so.SYSTEM_PROMPTS["solution"])
+        for mode in so.MODE_DIMENSIONS:
+            self.assertIn("names the dimension id the praise rests on", so.SYSTEM_PROMPTS[mode])
+
+    def test_missing_focus_answers_is_tolerated(self) -> None:
+        body = {"verdict": "approve", "summary": "", "findings": [], "coverage": []}
+        self.assertEqual(so.parse_findings(fake_response(body), "advice", ["Q1"])["focus_answers"], [])
+        self.assertNotIn("focus_answers", so.parse_findings(fake_response(body), "advice"))
+
+
+class DefectTests(unittest.TestCase):
+    def _kinds(self, answer: dict, mode: str = "advice", focus_ids: tuple[str, ...] = ("Q1", "Q2")) -> list[str]:
+        return [d["kind"] for d in so.detect_defects(answer, mode, focus_ids)]
+
+    def test_clean_answer_has_no_defects(self) -> None:
+        self.assertEqual(so.detect_defects(clean_advice_answer(), "advice", ("Q1", "Q2")), [])
+
+    def test_code_mode_has_no_defects(self) -> None:
+        self.assertEqual(so.detect_defects({"summary": "Looks good.", "findings": []}, "code"), [])
+
+    def test_coverage_missing(self) -> None:
+        answer = clean_advice_answer()
+        answer["coverage"] = answer["coverage"][:-1]
+        defects = so.detect_defects(answer, "advice", ("Q1", "Q2"))
+        self.assertEqual([d["kind"] for d in defects], ["coverage_missing"])
+        self.assertIn("internal_consistency", defects[0]["detail"])
+        # Praise resting on a dimension with no coverage item is unbacked as well.
+        answer["coverage"] = answer["coverage"][1:]
+        self.assertEqual(self._kinds(answer), ["coverage_missing", "coverage_missing", "unbacked_praise"])
+
+    def test_coverage_empty_basis(self) -> None:
+        answer = clean_advice_answer()
+        answer["coverage"][3]["basis"] = "  "
+        self.assertEqual(self._kinds(answer), ["coverage_empty_basis"])
+
+    def test_focus_missing(self) -> None:
+        answer = clean_advice_answer(("Q1",))
+        defects = so.detect_defects(answer, "advice", ("Q1", "Q2"))
+        self.assertEqual(defects, [{"kind": "focus_missing", "detail": "no focus_answers item for Q2"}])
+
+    def test_focus_unanswered(self) -> None:
+        for change in ({"answered": False}, {"answer": ""}, {"basis": ""}, {"answered": "true"}):
+            with self.subTest(change=change):
+                answer = clean_advice_answer()
+                answer["focus_answers"][1].update(change)
+                defects = so.detect_defects(answer, "advice", ("Q1", "Q2"))
+                self.assertEqual([d["kind"] for d in defects], ["focus_unanswered"])
+                self.assertTrue(defects[0]["detail"].startswith("Q2: "))
+
+    def test_unbacked_praise(self) -> None:
+        answer = clean_advice_answer()
+        answer["summary"] = "The plan has two steps. Overall the advice is solid and realistic."
+        defects = so.detect_defects(answer, "advice", ("Q1", "Q2"))
+        self.assertEqual(defects, [{"kind": "unbacked_praise",
+                                    "detail": 'summary sentence: "Overall the advice is solid and realistic."'}])
+
+    def test_praise_naming_a_dimension_without_backing_is_unbacked(self) -> None:
+        answer = clean_advice_answer()
+        answer["coverage"][0]["assessment"] = "problems_found"
+        self.assertEqual(self._kinds(answer), ["unbacked_praise"])  # names factual_accuracy, not backed
+        answer["coverage"][0]["assessment"] = "no_problems_found"
+        answer["coverage"][0]["basis"] = ""
+        self.assertEqual(self._kinds(answer), ["coverage_empty_basis", "unbacked_praise"])
+
+    def test_praise_lexicon_is_whole_word_and_case_insensitive_and_skips_negation(self) -> None:
+        answer = clean_advice_answer()
+        for summary, praised in (
+            ("GOOD plan.", True),
+            ("The goodwill is unclear.", False),          # not a whole word
+            ("The date is not correct.", False),           # negated
+            ("The date isn't accurate.", False),           # negated
+            ("This is well done overall.", True),          # a phrase
+            ("It is as well as it can be.", False),        # "well" alone is not in the lexicon
+            ("The dates are accurate per factual accuracy.", False),  # id with spaces names it
+        ):
+            with self.subTest(summary=summary):
+                answer["summary"] = summary
+                self.assertEqual("unbacked_praise" in self._kinds(answer), praised)
+
+    def test_lexicon_is_one_constant(self) -> None:
+        self.assertIn("sound", so.PRAISE_LEXICON)
+        self.assertEqual(len(set(so.PRAISE_LEXICON)), len(so.PRAISE_LEXICON))
+
+    def test_other_modes_check_coverage_and_praise_but_no_focus(self) -> None:
+        answer = {"coverage": [], "findings": [], "summary": "A good design.", "verdict": "approve"}
+        kinds = self._kinds(answer, mode="design", focus_ids=())
+        self.assertEqual(kinds.count("coverage_missing"), len(so.MODE_DIMENSIONS["design"]))
+        self.assertIn("unbacked_praise", kinds)
+        self.assertNotIn("focus_missing", kinds)
+
+    def test_malformed_items_do_not_crash(self) -> None:
+        answer = {"coverage": ["x", None], "focus_answers": "none", "summary": None}
+        kinds = self._kinds(answer)
+        self.assertEqual(kinds.count("coverage_missing"), len(ADVICE_DIMENSIONS))
+        self.assertEqual(kinds.count("focus_missing"), 2)
+
+
+def previous_output(answer: dict | None = None, iteration: int = 0, mode: str = "advice",
+                    cost_usd: float | None = 0.01, cost_dkk: float | None = 0.07, **extra: object) -> dict:
+    """A synthetic output of an earlier run: part 1 plus the script's part 2."""
+    output = dict(answer or clean_advice_answer())
+    output.update({
+        "mode": mode,
+        "model_version": "gemini-3.1-pro-preview",
+        "usage": dict(CONTROL_USAGE),
+        "cost": {"usd": cost_usd, "dkk": cost_dkk},
+        "iteration": iteration,
+        "cost_total": {"usd": cost_usd, "dkk": cost_dkk, "calls": iteration + 1},
+        "defects": [{"kind": "focus_missing", "detail": "planted: must not be trusted"}],
+    })
+    output.update(extra)
+    return output
+
+
+class FollowUpTests(OwnedRepoCase):
+    ADVICE = ("--requirements-text", "r", "--files", "a.py", "--mode", "advice", "--focus", "a?", "--focus", "b?")
+
+    def write_previous(self, output: dict) -> str:
+        path = self.root / "previous.json"  # outside any repo on purpose: the file is not path-guarded
+        path.write_text(json.dumps(output), encoding="utf-8")
+        return str(path)
+
+    def _with_praise(self) -> dict:
+        answer = clean_advice_answer()
+        answer["summary"] = "A solid plan."
+        return answer
+
+    def test_turn_order_and_recomputed_defects(self) -> None:
+        path = self.write_previous(previous_output(self._with_praise()))
+        code, out, err = self.run_main(*self.ADVICE, "--dry-run", "--follow-up", path,
+                                       "--extra-defect", "Q2 is answered only in part")
+        self.assertEqual(code, 0)
+        contents = json.loads(out)["contents"]
+        self.assertEqual([c["role"] for c in contents], ["user", "model", "user"])
+        sent_back = json.loads(contents[1]["parts"][0]["text"])
+        self.assertEqual(list(sent_back), ["coverage", "focus_answers", "findings", "summary", "verdict"])
+        follow_up = contents[2]["parts"][0]["text"]
+        self.assertIn('[unbacked_praise] summary sentence: "A solid plan."', follow_up)
+        self.assertIn("[reviewer_named] Q2 is answered only in part", follow_up)
+        self.assertNotIn("planted", follow_up)  # the file's own defects list is never trusted
+        self.assertIn("follow_up=1 defects_sent=2", err)
+
+    def test_live_shaped_follow_up_output(self) -> None:
+        path = self.write_previous(previous_output(self._with_praise(), cost_usd=0.01, cost_dkk=0.07))
+        code, out, err = self.run_main(*self.ADVICE, "--follow-up", path,
+                                       response=fake_response(clean_advice_answer()))
+        self.assertEqual(code, 0)
+        result = json.loads(out)
+        self.assertEqual(result["iteration"], 1)
+        self.assertEqual(result["defects"], [])
+        self.assertEqual([d["kind"] for d in result["defects_sent"]], ["unbacked_praise"])
+        self.assertEqual(result["cost_total"], {"usd": round(0.20191 + 0.01, 6), "dkk": round(1.3766 + 0.07, 4),
+                                                "calls": 2, "estimate": True})
+        self.assertIn("cost total (estimate): 0.2119 USD = 1.45 DKK over 2 calls", err)
+        self.assertIn("defects: 0", err)
+
+    def test_first_call_carries_iteration_and_total(self) -> None:
+        code, out, _ = self.run_main(*self.ADVICE, response=fake_response(self._with_praise()))
+        self.assertEqual(code, 0)
+        result = json.loads(out)
+        self.assertEqual(result["iteration"], 0)
+        self.assertEqual(result["cost_total"]["usd"], result["cost"]["usd"])
+        self.assertEqual([d["kind"] for d in result["defects"]], ["unbacked_praise"])
+        self.assertNotIn("defects_sent", result)
+
+    def test_code_mode_output_has_no_defects_key(self) -> None:
+        code, out, _ = self.run_main("--requirements-text", "r", "--files", "a.py",
+                                     response=fake_response({"verdict": "approve", "summary": "", "findings": []}))
+        self.assertEqual(code, 0)
+        self.assertNotIn("defects", json.loads(out))
+
+    def test_cap_refusal(self) -> None:
+        path = self.write_previous(previous_output(self._with_praise(), iteration=so.MAX_FOLLOW_UPS))
+        code, out, err = self.run_main(*self.ADVICE, "--follow-up", path)
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertTrue(err.startswith("follow-up: REFUSED, nothing was sent."))
+        self.assertIn("the cap is 2 follow-ups", err)
+        # One below the cap is still allowed.
+        path = self.write_previous(previous_output(self._with_praise(), iteration=so.MAX_FOLLOW_UPS - 1))
+        code, _, err = self.run_main(*self.ADVICE, "--follow-up", path, "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn(f"follow_up={so.MAX_FOLLOW_UPS}", err)
+
+    def test_mode_mismatch_refusal(self) -> None:
+        path = self.write_previous(previous_output(self._with_praise(), mode="solution"))
+        code, _, err = self.run_main(*self.ADVICE, "--follow-up", path, "--dry-run")
+        self.assertEqual(code, 2)
+        self.assertIn("mode 'solution' but this run is mode 'advice'", err)
+
+    def test_nothing_to_fix_is_refused(self) -> None:
+        path = self.write_previous(previous_output())
+        code, _, err = self.run_main(*self.ADVICE, "--follow-up", path, "--dry-run")
+        self.assertEqual(code, 2)
+        self.assertIn("nothing to fix", err)
+        code, _, _ = self.run_main(*self.ADVICE, "--follow-up", path, "--dry-run", "--extra-defect", "x")
+        self.assertEqual(code, 0)
+
+    def test_bad_shapes_are_errors(self) -> None:
+        for bad in ([], {"mode": "poetry", "findings": [], "summary": "", "verdict": ""},
+                    previous_output(findings="none"), previous_output(coverage=["x"]),
+                    previous_output(iteration=-1), previous_output(iteration=True), previous_output(summary=3)):
+            with self.subTest(bad=str(bad)[:40]):
+                code, _, err = self.run_main(*self.ADVICE, "--follow-up", self.write_previous(bad), "--dry-run")
+                self.assertEqual(code, 1)
+                self.assertIn("--follow-up file", err)
+        path = self.root / "broken.json"
+        path.write_text("{not json", encoding="utf-8")
+        code, _, err = self.run_main(*self.ADVICE, "--follow-up", str(path), "--dry-run")
+        self.assertEqual(code, 1)
+        self.assertIn("not valid JSON", err)
+
+    def test_extra_defect_needs_follow_up(self) -> None:
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            so.parse_args(["--requirements-text", "r", "--extra-defect", "x"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_part1_drops_script_keys(self) -> None:
+        part1 = so.part1_of(previous_output(), "advice")
+        self.assertEqual(set(part1), {"coverage", "focus_answers", "findings", "summary", "verdict"})
+        code_part1 = so.part1_of({"verdict": "a", "summary": "s", "findings": [], "cost": {}}, "code")
+        self.assertEqual(list(code_part1), ["verdict", "summary", "findings"])
+
+    def test_cost_total(self) -> None:
+        this = {"usd": 0.1, "dkk": 0.68}
+        self.assertEqual(so.total_cost(this, None), {"usd": 0.1, "dkk": 0.68, "calls": 1, "estimate": True})
+        chained = so.total_cost(this, {"cost_total": {"usd": 0.2, "dkk": 1.36, "calls": 2}})
+        self.assertEqual(chained, {"usd": 0.3, "dkk": 2.04, "calls": 3, "estimate": True})
+        # An output written before cost_total existed: its own cost counts as one call.
+        self.assertEqual(so.total_cost(this, {"cost": {"usd": 0.2, "dkk": 1.36}})["calls"], 2)
+        for unknown in ({"cost_total": {"usd": None, "dkk": None, "calls": 2}}, {"cost": {"usd": None, "dkk": None}}):
+            total = so.total_cost(this, unknown)
+            self.assertIsNone(total["usd"])
+            self.assertIn("unknown", total["reason"])
+            self.assertIn("unknown", so.cost_total_line(total))
+        self.assertIsNone(so.total_cost({"usd": None, "dkk": None}, None)["usd"])
+        self.assertIsNone(so.total_cost(this, {})["usd"])
 
 
 if __name__ == "__main__":
