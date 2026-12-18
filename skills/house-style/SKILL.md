@@ -22,9 +22,20 @@ This skill holds the rules, not the craft. For prose quality see [[writing-clear
 - **No emojis.**
 - **No AI phrasing:** no "honestly" or "ærligt" as a prefix, no praise, no filler.
 
+## Danish terms
+
+Benny uses the English word for some technical terms. Write these in Danish text too, also in Danish code comments, column comments and documentation:
+
+- "cluster" (clusteret, clustere), never "klynge";
+- "dry run", never "tørkørsel".
+
+When he corrects another term, add it to this list.
+
 ## Measured or unverified, never "probable"
 
 Never call anything "probable" or "sandsynligt". Separate what was measured from what is unverified: say what was checked and how, and for the rest say plainly that it is unverified, why, and how to test it.
+
+"Unverified" is not a place to park what can be tried. Before work is called ready for a PR, try what can be tried cheaply in a development environment: the normal run, a rerun, recovery after a run that stops halfway, a full rebuild. A "not tested" list in a PR holds only what cannot be tried there, such as a schedule that has not fired yet or another environment.
 
 ## No attribution lines
 

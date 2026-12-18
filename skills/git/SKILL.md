@@ -23,6 +23,7 @@ Commit author identity (set per repo) is not the same as which account `gh` acts
 
 - **Releases, PRs, and repo creation on a singularity-consult repo need the singularity-consult account active.** Switch first: `gh auth switch -u singularity-consult` (and back with `gh auth switch -u bechseges` for SEGES work). Both accounts can be logged in at once.
 - A failing `gh release create` / `gh pr create` that says `"workflow" scope may be required` is usually **not** a scope problem; it is the active account lacking access to that repo. Check `gh auth status` before chasing scopes.
+- `gh pr edit` can fail on a token without the `read:project` scope, because it reads the PR's project fields. To change only the title or the body, call the REST API instead: `gh api -X PATCH repos/<owner>/<repo>/pulls/<n> -F body=@<file>` (or `-f title=...`).
 - Plain `git push` does not have this problem: it uses the per-path stored credential (Git Credential Manager with `credential.useHttpPath=true`), so it pushes as the right account without a prompt. This is why the improve-skill flow pushes without switching and switches account only around its `gh` calls.
 
 ## Branch naming
