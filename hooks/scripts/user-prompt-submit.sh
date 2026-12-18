@@ -1,5 +1,6 @@
 #!/bin/sh
-# Reminds Claude to offer a diary entry when the user writes "gem status".
+# Reminds Claude to offer a diary entry when the user writes "gem status",
+# or to write it right away when the same message already asks for one.
 # UserPromptSubmit hooks get JSON on stdin (the user's text is in "prompt")
 # and add plain stdout to Claude's context, so no JSON output is needed.
 # Uses only POSIX sh + tr + grep, so it runs under Git Bash on Windows and sh on macOS/Linux.
@@ -24,7 +25,7 @@ fi
 if LC_ALL=C tr -d '\n\r' 2>/dev/null |
   LC_ALL=C grep -i -q '"prompt"[[:space:]]*:[[:space:]]*"[^"\\]*\(\\.[^"\\]*\)*gem  *status' 2>/dev/null
 then
-  echo "[outer_heaven] Brugeren skrev 'gem status'. Når status er gemt i command-deck: stil ét spørgsmål, om der også skal skrives et dagbogsindlæg (diary-skillen) for sessionens arbejde. Skriv ikke dagbogen uden et ja."
+  echo "[outer_heaven] Brugeren skrev 'gem status'. Når status er gemt i command-deck: beder beskeden selv om en dagbog, så skriv den (diary-skillen) uden at spørge først. Ellers stil ét spørgsmål, om der også skal skrives et dagbogsindlæg for sessionens arbejde, og skriv det ikke uden et ja."
 fi
 
 exit 0
